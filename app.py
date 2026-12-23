@@ -1,0 +1,306 @@
+# Make sure the config file exists
+import os
+import shutil
+import sys
+
+# We need the CWD for finding the config file, but while we're at it, add it to sys.path
+now_dir = os.getcwd()
+sys.path.append(now_dir)
+
+from assets.updater import ensure_not_updating
+
+ensure_not_updating(now_dir)
+
+from rvc.lib.terminal import start_capture
+
+start_capture()
+
+# TODO: This path is regenerated all over the place in Applio
+# should probably be in a static module for everything to reference
+CONFIG_PATH = os.path.join(now_dir, "assets", "config.json")
+os.environ.setdefault("APPLIO_CONFIG_FILE", CONFIG_PATH)
+
+# The base config file to start from
+CONFIG_TEMPLATE_PATH = os.path.join(now_dir, "assets", "config_template.json")
+
+if not os.path.exists(CONFIG_PATH):
+    print("Config file not found. Creating fresh from template.")
+    shutil.copy(CONFIG_TEMPLATE_PATH, CONFIG_PATH)
+
+# Plataform config
+from rvc.lib.platform import platform_config
+
+platform_config()
+
+import argparse
+import types
+import gradio as gr
+import pathlib
+import logging
+
+DEFAULT_SERVER_NAME = "127.0.0.1"
+DEFAULT_PORT = 6969
+MAX_PORT_ATTEMPTS = 10
+
+_ARG_PARSER = argparse.ArgumentParser(
+    description="Consultadd Voice Changer",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+)
+_ARG_PARSER.add_argument(
+    "--port", type=int, default=DEFAULT_PORT, help="Server port (default: %(default)s)"
+)
+_ARG_PARSER.add_argument(
+    "--server-name",
+    type=str,
+    default=DEFAULT_SERVER_NAME,
+    help="Server hostname (default: %(default)s)",
+)
+_ARG_PARSER.add_argument(
+    "--share", action="store_true", help="Create a public Gradio share link"
+)
+_ARG_PARSER.add_argument(
+    "--open", action="store_true", help="Open the browser automatically"
+)
+_ARG_PARSER.add_argument(
+    "--client", action="store_true", help="Enable client mode (mounts realtime API)"
+)
+_ARG_PARSER.add_argument(
+    "--audio-bridge",
+    action="store_true",
+    help="Enable opt-in audio bridge controls and listener routes (localhost only)",
+)
+_args, _ = _ARG_PARSER.parse_known_args()
+bridge_mode = _args.audio_bridge
+if bridge_mode and (
+    _args.share or _args.server_name not in ("127.0.0.1", "localhost", "::1")
+):
+    _ARG_PARSER.error(
+        "--audio-bridge requires localhost and cannot be combined with --share. Use an encrypted SSH tunnel or an HTTPS proxy restricted to /audio-bridge/ for the listener."
+    )
+client_mode = _args.client
+_has_share = _args.share
+_has_open = _args.open
+
+# Set up logging
+logging.getLogger("uvicorn").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+# Suppress ConnectionResetError on Windows when a remote peer forcibly closes the
+# connection during asyncio shutdown (WinError 10054 / ProactorBasePipeTransport).
+if sys.platform == "win32":
+    import asyncio.proactor_events as _pe
+
+    _orig_ccl = _pe._ProactorBasePipeTransport._call_connection_lost
+
+    def _ccl_patched(self, exc):
+        try:
+            _orig_ccl(self, exc)
+        except ConnectionResetError:
+            pass
+
+    _pe._ProactorBasePipeTransport._call_connection_lost = _ccl_patched
+
+# Fix Gradio NoneType error when entering an invalid value
+gr.Number.preprocess = types.MethodType(
+    lambda self, payload: (
+        None
+        if payload is None
+        or (self.minimum is not None and payload < self.minimum)
+        or (self.maximum is not None and payload > self.maximum)
+        else self.round_to_precision(payload, self.precision)
+    ),
+    gr.Number,
+)
+
+# detect gradio
+GRADIO_6 = int(gr.__version__.split(".")[0]) >= 6
+
+# Zluda hijack
+import rvc.lib.zluda
+
+# Import the consultant-facing tabs only. The underlying engine modules remain
+# available to the workflows, but are not exposed as separate navigation pages.
+from assets.app_shell import build_workspace, create_theme, stylesheet
+from tabs.inference.inference import inference_tab
+from tabs.realtime.realtime import realtime_tab
+from tabs.instructions.instructions import instructions_tab
+
+# Run prerequisites
+from core import run_prerequisites_script
+
+run_prerequisites_script(
+    pretraineds_hifigan=True,
+    models=True,
+    exe=True,
+)
+
+# Initialize i18n
+from assets.i18n.i18n import I18nAuto
+
+i18n = I18nAuto()
+
+# Start Discord presence if enabled
+from tabs.settings.sections.presence import load_config_presence
+
+if load_config_presence():
+    from assets.discord_presence import RPCManager
+
+    RPCManager.start_presence()
+
+# Check installation
+import assets.installation_checker as installation_checker
+
+installation_checker.check_installation()
+
+# Load theme
+import assets.themes.loadThemes as loadThemes
+
+my_applio = (
+    create_theme()
+    if loadThemes.read_current_theme() in ("Applio", "ParityError/Interstellar")
+    else loadThemes.load_theme() or create_theme()
+)
+app_css = stylesheet()
+
+# Define Gradio interface
+with gr.Blocks(
+    title="Consultadd Voice Changer",
+    **(
+        {
+            "theme": my_applio,
+            "css": app_css,
+            "js": (
+                (
+                    "() => {\n"
+                    + pathlib.Path(
+                        os.path.join(now_dir, "tabs", "realtime", "main.js")
+                    ).read_text()
+                    + "\n}"
+                )
+                if client_mode
+                else None
+            ),
+        }
+        if not GRADIO_6
+        else {}
+    ),
+) as Applio:
+    build_workspace(
+        {
+            "inference": inference_tab,
+            "realtime": realtime_tab,
+            "instructions": instructions_tab,
+        },
+        i18n,
+    )
+
+
+def launch_gradio(server_name: str, server_port: int) -> None:
+    app, _, _ = Applio.launch(
+        share=_has_share,
+        inbrowser=_has_open,
+        server_name=server_name,
+        server_port=server_port,
+        prevent_thread_lock=client_mode or bridge_mode,
+        allowed_paths=["logs"],
+        **(
+            {
+                "theme": my_applio,
+                "css": app_css,
+                "js": (
+                    pathlib.Path(
+                        os.path.join(now_dir, "tabs", "realtime", "main.js")
+                    ).read_text()
+                    if client_mode
+                    else None
+                ),
+            }
+            if GRADIO_6
+            else {}
+        ),
+    )
+
+    # Mount TensorBoard proxy so it's accessible from any origin
+    from rvc.lib.tools.launch_tensorboard import get_tb_url
+    import httpx
+    from fastapi import Request, Response
+
+    @app.api_route(
+        "/tensorboard/{path:path}",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    )
+    @app.api_route(
+        "/tensorboard",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    )
+    async def tb_proxy(request: Request, path: str = ""):
+        tb_url = get_tb_url()
+        if not tb_url:
+            return Response("TensorBoard not started", status_code=503)
+        url = f"{tb_url.rstrip('/')}/{path}"
+        if request.url.query:
+            url = f"{url}?{request.url.query}"
+        async with httpx.AsyncClient() as client:
+            resp = await client.request(
+                method=request.method,
+                url=url,
+                headers={
+                    k: v
+                    for k, v in request.headers.items()
+                    if k.lower() not in ["host"]
+                },
+                content=await request.body(),
+            )
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type"),
+        )
+
+    if client_mode:
+        from rvc.realtime.client import app as fastapi_app
+
+        app.mount("/api", fastapi_app)
+
+    if bridge_mode:
+        from rvc.realtime.bridge_web import router as bridge_router
+
+        # Gradio mounts '/' last. Insert the specific routes before that mount
+        # so its catch-all cannot swallow the listener endpoints.
+        existing_routes = list(app.router.routes)
+        app.include_router(bridge_router, prefix="/audio-bridge")
+        new_routes = app.router.routes[len(existing_routes) :]
+        app.router.routes[:] = new_routes + existing_routes
+
+    if client_mode or bridge_mode:
+        import time
+
+        try:
+            while Applio.is_running:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if bridge_mode:
+                from rvc.realtime.bridge import bridge
+
+                bridge.stop()
+            Applio.close()
+
+
+if __name__ == "__main__":
+    port = _args.port
+    server = _args.server_name
+
+    for _ in range(MAX_PORT_ATTEMPTS):
+        try:
+            launch_gradio(server, port)
+            break
+        except OSError:
+            print(
+                f"Failed to launch on port {port}, trying again on port {port - 1}..."
+            )
+            port -= 1
+        except Exception as error:
+            print(f"An error occurred launching Gradio: {error}")
+            break

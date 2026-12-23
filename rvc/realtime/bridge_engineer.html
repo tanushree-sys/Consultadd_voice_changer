@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audio Bridge Engineer</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f3;--panel:#fff;--text:#202320;--muted:#626862;--line:#d8ddd8;--accent:#236844}
+@media(prefers-color-scheme:dark){:root{--bg:#131715;--panel:#1c211e;--text:#edf2ee;--muted:#b0bbb3;--line:#39443c;--accent:#8bd5ac}}
+*{box-sizing:border-box}body{margin:0;padding:48px 16px;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,sans-serif}
+main{max-width:660px;margin:auto;padding:28px;background:var(--panel);border:1px solid var(--line);border-radius:16px}
+h1{font-size:28px;line-height:1.2;margin:8px 0 18px}p{color:var(--muted)}label{display:block;margin-top:20px}input[type=password]{width:100%;padding:12px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;font:inherit}
+button{font:inherit;padding:10px 18px;margin:16px 8px 0 0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);cursor:pointer}button:disabled{opacity:.5;cursor:default}
+#status,#microphone-status{border-left:4px solid var(--accent);padding:10px 14px;margin-top:24px;overflow-wrap:anywhere}small{color:var(--muted)}input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<main>
+<small>APPLIO · DISCLOSED REMOTE ASSISTANCE</small>
+<h1>Audio Bridge Engineer</h1>
+<p>Listen to the meeting and any microphone audio the host explicitly shares. You can separately enable your microphone to send your voice to the host. Your microphone is excluded from the audio returned to this page. Use headphones to reduce echo; this page does not record audio or access your camera.</p>
+<label for="token">Session key</label>
+<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the key supplied by the host">
+<label><input id="consent" type="checkbox"> I am an authorized engineer. All meeting participants agree to this audio sharing, including my voice if I enable my microphone.</label>
+<button id="connect" type="button">Connect and listen</button>
+<button id="disconnect" type="button" disabled>Disconnect</button>
+<label for="volume">Listening volume: <output id="volume-value">100%</output></label>
+<input id="volume" type="range" min="0" max="300" step="5" value="100">
+<p><small>Start at a comfortable headphone volume. This changes only what you hear, not your microphone level or the meeting.</small></p>
+<button id="enable-microphone" type="button" disabled>Enable microphone</button>
+<button id="mute-microphone" type="button" disabled>Mute microphone</button>
+<div id="microphone-status" role="status" aria-live="polite">Microphone off. Nothing is being sent.</div>
+<p><small>Connecting never requests microphone access. Enable microphone requires host permission and a separate browser permission prompt. Mute stops microphone tracks; enabling again requests a fresh stream. The host decides how your voice is routed into the meeting.</small></p>
+<div id="status" role="status" aria-live="polite">Disconnected. The host must start the bridge first.</div>
+<p><small>The host can revoke this session at any time. For remote access, use HTTPS or an encrypted SSH tunnel to localhost; do not expose plain HTTP to the internet. Microphone capture requires a secure browser context and AudioWorklet support.</small></p>
+</main>
+<script nonce="__NONCE__">
+(() => {
+  'use strict';
+  // BEGIN MICROPHONE WORKLET: extracted verbatim by the Node tests.
+  const MICROPHONE_WORKLET = String.raw`
+class BridgeMicrophone extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.step = sampleRate / 48000;
+    this.untilNext = 0;
+    this.havePrevious = false;
+    this.previous = 0;
+    this.packet = new ArrayBuffer(1920);
+    this.view = new DataView(this.packet);
+    this.filled = 0;
+    this.stopped = false;
+    this.port.onmessage = event => {
+      if (event.data.type === 'stop') {
+        this.stopped = true;
+        this.filled = 0;
+        this.havePrevious = false;
+      }
+    };
+  }
+  emit(value) {
+    value = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+    this.view.setInt16(this.filled * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+    if (++this.filled === 960) {
+      this.port.postMessage({type: 'packet', pcm: this.packet, capturedAt: currentTime}, [this.packet]);
+      this.packet = new ArrayBuffer(1920);
+      this.view = new DataView(this.packet);
+      this.filled = 0;
+    }
+  }
+  process(inputs, outputs) {
+    // Always silent: this output only keeps the capture graph running.
+    for (const output of outputs) for (const channel of output) channel.fill(0);
+    if (this.stopped) return false;
+    const channel = inputs[0] && inputs[0][0];
+    if (!channel) return true;
+    for (let i = 0; i < channel.length; i++) {
+      const value = Number.isFinite(channel[i]) ? channel[i] : 0;
+      if (!this.havePrevious) {
+        this.havePrevious = true;
+        this.emit(value);
+        this.untilNext = this.step;
+      } else {
+        // Fractional phase and the preceding sample survive render quanta.
+        // Linear interpolation is intended for speech, not mastering-quality SRC.
+        this.untilNext -= 1;
+        while (this.untilNext <= 1e-10) {
+          this.emit(this.previous + (value - this.previous) * (1 + this.untilNext));
+          this.untilNext += this.step;
+        }
+      }
+      this.previous = value;
+    }
+    return true;
+  }
+}
+registerProcessor('bridge-microphone', BridgeMicrophone);
+`;
+  // END MICROPHONE WORKLET
+
+  const el = id => document.getElementById(id);
+  const key = el('token'), start = el('connect'), stop = el('disconnect');
+  const status = el('status'), consent = el('consent');
+  const enableMic = el('enable-microphone'), muteMic = el('mute-microphone');
+  const micStatus = el('microphone-status');
+  const volume = el('volume'), volumeValue = el('volume-value');
+  key.value = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+  history.replaceState(null, '', location.pathname + location.search);
+  const MAX_BUFFERED_BYTES = 19200; // At most ten 20 ms packets in the WebSocket queue.
+  let session = null, generation = 0;
+  const current = s => session === s && generation === s.generation;
+  const micCurrent = (s, epoch, resources) => current(s) && s.micGeneration === epoch && s.mic === resources;
+  const socketOpen = s => s.socket && s.socket.readyState === WebSocket.OPEN;
+  function microphoneUnavailable(s) {
+    if (!s.allowed) return 'The host has not allowed the engineer microphone.';
+    if (!window.isSecureContext) return 'Microphone requires a secure context: HTTPS or a trusted localhost address.';
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !s.context.audioWorklet || !window.AudioWorkletNode) {
+      return 'Microphone requires browser support for getUserMedia and AudioWorklet.';
+    }
+    return '';
+  }
+  function controls() {
+    const s = session;
+    start.disabled = !!s; stop.disabled = !s;
+    key.disabled = !!s;
+    enableMic.disabled = !s || !s.ready || !!microphoneUnavailable(s) || !!s.mic;
+    muteMic.disabled = !s || !s.mic;
+    muteMic.textContent = s && s.mic && !s.micEnabled ? 'Cancel microphone request' : 'Mute microphone';
+    if (!s) micStatus.textContent = 'Microphone off. Nothing is being sent.';
+    else if (s.micEnabled) micStatus.textContent = 'Microphone ACTIVE — sending your voice to the host. Use Mute to stop capture.';
+    else if (s.mic) micStatus.textContent = 'Microphone pending — waiting for permission or audio setup. Not sending audio.';
+    else micStatus.textContent = s.micNotice || (!s.ready ? 'Microphone off — awaiting authentication.' : microphoneUnavailable(s)) || 'Microphone off. Nothing is being sent.';
+  }
+  function releaseMicrophone(r) {
+    if (!r) return;
+    if (r.stream) {
+      for (const track of r.stream.getTracks()) { track.onended = null; try { track.stop(); } catch (_) {} }
+      r.stream = null;
+    }
+    if (r.node) {
+      r.node.port.onmessage = null;
+      try { r.node.port.postMessage({type: 'stop'}); r.node.port.close(); } catch (_) {}
+    }
+    for (const name of ['source', 'node', 'gain']) {
+      if (r[name]) { try { r[name].disconnect(); } catch (_) {} r[name] = null; }
+    }
+    if (r.url) { URL.revokeObjectURL(r.url); r.url = null; }
+  }
+  function stopMicrophone(s, announce = true) {
+    ++s.micGeneration; // Invalidates permission promises and already queued worklet events.
+    const wasEnabled = s.micEnabled;
+    s.micEnabled = false;
+    releaseMicrophone(s.mic); s.mic = null;
+    if (announce && wasEnabled && socketOpen(s)) {
+      try { s.socket.send(JSON.stringify({type: 'microphone', enabled: false, id: s.micGeneration})); }
+      catch (_) { if (current(s)) disconnect('Connection failed. Microphone capture stopped.'); }
+    }
+    if (current(s)) controls();
+  }
+  function clearPlayback(s) {
+    for (const source of s.sources) {
+      source.onended = null;
+      try { source.stop(); } catch (_) {}
+      try { source.disconnect(); } catch (_) {}
+    }
+    s.sources.clear(); s.nextTime = 0;
+  }
+  function disconnect(message) {
+    const s = session;
+    session = null; ++generation;
+    if (s) {
+      stopMicrophone(s);
+      clearInterval(s.timer);
+      if (s.socket) {
+        s.socket.onopen = s.socket.onmessage = s.socket.onclose = s.socket.onerror = null;
+        try { s.socket.close(); } catch (_) {}
+      }
+      clearPlayback(s);
+      for (const node of [s.playbackGain, s.limiter]) { if (node) { try { node.disconnect(); } catch (_) {} } }
+      if (s.context) s.context.close().catch(() => {});
+    }
+    controls(); status.textContent = message;
+  }
+  volume.oninput = () => {
+    volumeValue.textContent = volume.value + '%';
+    if (session && session.playbackGain) session.playbackGain.gain.setTargetAtTime(Number(volume.value) / 100, session.context.currentTime, .02);
+  };
+  stop.onclick = () => disconnect('Disconnected. Playback and microphone capture stopped.');
+  muteMic.onclick = () => {
+    if (!session) return;
+    session.micNotice = 'Microphone off. Capture stopped; nothing is being sent.';
+    stopMicrophone(session);
+  };
+  consent.onchange = () => { if (!consent.checked && session) disconnect('Disconnected. Audio sharing consent withdrawn.'); };
+  enableMic.onclick = async () => {
+    const s = session;
+    if (!s || !s.ready || s.mic) return;
+    const unavailable = microphoneUnavailable(s);
+    if (unavailable) { s.micNotice = unavailable; controls(); return; }
+    const epoch = ++s.micGeneration;
+    const r = {stream: null, node: null, source: null, gain: null, url: null};
+    s.mic = r; s.micNotice = ''; controls();
+    try {
+      // Only this explicit button requests capture, never Connect or ready.
+      r.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {echoCancellation: {ideal: true}, noiseSuppression: {ideal: true}, autoGainControl: {ideal: true}},
+        video: false
+      });
+      if (!micCurrent(s, epoch, r)) { releaseMicrophone(r); return; }
+      // Register the processor only once per AudioContext. Re-registering its
+      // name on every unmute would make the second addModule fail in browsers.
+      if (!s.workletModule) {
+        r.url = URL.createObjectURL(new Blob([MICROPHONE_WORKLET], {type: 'text/javascript'}));
+        s.workletModule = s.context.audioWorklet.addModule(r.url).catch(error => {
+          s.workletModule = null; throw error;
+        });
+      }
+      await s.workletModule;
+      if (r.url) { URL.revokeObjectURL(r.url); r.url = null; }
+      if (!micCurrent(s, epoch, r)) { releaseMicrophone(r); return; }
+      await s.context.resume();
+      if (!micCurrent(s, epoch, r)) { releaseMicrophone(r); return; }
+      if (!socketOpen(s)) { disconnect('Connection lost. Microphone capture stopped.'); return; }
+      r.node = new AudioWorkletNode(s.context, 'bridge-microphone', {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit'
+      });
+      r.source = s.context.createMediaStreamSource(r.stream);
+      r.gain = s.context.createGain(); r.gain.gain.value = 0;
+      r.node.port.onmessage = event => {
+        if (!micCurrent(s, epoch, r) || !s.micEnabled || !socketOpen(s)) return;
+        const packet = event.data;
+        if (packet.type !== 'packet' || !(packet.pcm instanceof ArrayBuffer) || packet.pcm.byteLength !== 1920) return;
+        // Discard old port messages after a stalled main thread, and drop new
+        // frames under network backpressure. Never build a reconnect backlog.
+        if (!Number.isFinite(packet.capturedAt) || s.context.currentTime - packet.capturedAt > .25) return;
+        if (s.socket.bufferedAmount + packet.pcm.byteLength > MAX_BUFFERED_BYTES) return;
+        try { s.socket.send(packet.pcm); }
+        catch (_) { if (current(s)) disconnect('Connection failed. Microphone capture stopped.'); }
+      };
+      try { s.socket.send(JSON.stringify({type: 'microphone', enabled: true, id: epoch})); }
+      catch (error) { disconnect('Connection failed while enabling microphone: ' + error.message); return; }
+      s.micEnabled = true; // The control frame is queued before any PCM packet.
+      r.source.connect(r.node); r.node.connect(r.gain); r.gain.connect(s.context.destination);
+      for (const track of r.stream.getAudioTracks()) {
+        track.onended = () => {
+          if (micCurrent(s, epoch, r)) {
+            s.micNotice = 'Microphone off. The capture device stopped; enable again to retry.';
+            stopMicrophone(s);
+          }
+        };
+      }
+      if (!r.stream.getAudioTracks().some(track => track.readyState === 'live')) throw new Error('No live microphone track.');
+      controls();
+    } catch (error) {
+      if (!micCurrent(s, epoch, r)) { releaseMicrophone(r); return; }
+      s.micNotice = 'Microphone off. Unable to enable capture: ' + error.message;
+      stopMicrophone(s);
+    }
+  };
+  function receive(s, event) {
+    if (!current(s)) return;
+    try {
+      if (typeof event.data === 'string') {
+        const meta = JSON.parse(event.data);
+        if (meta.type === 'error') { disconnect('Host error: ' + (meta.message || 'Audio sharing stopped.')); return; }
+        if (meta.type === 'microphone_ack' && s.ready && typeof meta.enabled === 'boolean') {
+          // A delayed mute acknowledgement must not cancel a newer unmute.
+          if (Number.isSafeInteger(meta.id) && meta.id !== s.micGeneration) return;
+          if (!meta.enabled) {
+            s.micNotice = 'Microphone off. The host confirmed microphone disabled.';
+            stopMicrophone(s);
+          }
+          return; // Acknowledgements never replace or reset authenticated ready.
+        }
+        if (s.ready || meta.type !== 'ready' || meta.sample_rate !== 48000 || meta.block_size !== 960 ||
+            meta.encoding !== 'pcm_s16le' || meta.role !== 'engineer' || typeof meta.engineer_microphone_allowed !== 'boolean') {
+          throw new Error('Unsupported server response.');
+        }
+        s.ready = true; s.allowed = meta.engineer_microphone_allowed; s.lastPacket = performance.now();
+        status.textContent = 'Connected — listening. Waiting for meeting audio…'; controls(); return;
+      }
+      if (!s.ready || !(event.data instanceof ArrayBuffer) || event.data.byteLength !== 1920) throw new Error('Unexpected audio format.');
+      s.lastPacket = performance.now();
+      const view = new DataView(event.data);
+      const buffer = s.context.createBuffer(1, 960, 48000);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < 960; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
+      if (s.nextTime - s.context.currentTime > .25) clearPlayback(s);
+      s.nextTime = Math.max(s.nextTime, s.context.currentTime + .06);
+      const source = s.context.createBufferSource(); source.buffer = buffer;
+      source.connect(s.playbackGain); s.sources.add(source);
+      source.onended = () => { s.sources.delete(source); source.disconnect(); };
+      source.start(s.nextTime); s.nextTime += buffer.duration;
+      status.textContent = 'Connected — meeting audio streaming. Your microphone is not included in this return feed.';
+    } catch (error) { disconnect(error.message || 'Unsupported server response.'); }
+  }
+  start.onclick = async () => {
+    if (session) return;
+    if (!consent.checked) { status.textContent = 'Confirm authorization and participant consent first.'; return; }
+    if (!key.value.trim()) { status.textContent = 'Enter the session key from the host.'; return; }
+    if (location.protocol !== 'https:' && !(location.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))) {
+      status.textContent = 'Remote audio sharing requires HTTPS. Alternatively use localhost through an encrypted SSH tunnel.'; return;
+    }
+    const s = {generation: ++generation, socket: null, context: null, playbackGain: null, limiter: null,
+      sources: new Set(), nextTime: 0, ready: false, allowed: false, mic: null, micEnabled: false, micGeneration: 0,
+      micNotice: '', workletModule: null, timer: null, lastPacket: performance.now()};
+    session = s; controls(); status.textContent = 'Connecting…';
+    try {
+      s.context = new AudioContext();
+      await s.context.resume();
+      if (!current(s)) return; // Disconnect/reconnect during resume cannot resurrect this session.
+      s.playbackGain = s.context.createGain(); s.playbackGain.gain.value = Number(volume.value) / 100;
+      s.limiter = s.context.createDynamicsCompressor();
+      s.limiter.threshold.value = -1; s.limiter.knee.value = 0; s.limiter.ratio.value = 20;
+      s.limiter.attack.value = .003; s.limiter.release.value = .1;
+      s.playbackGain.connect(s.limiter); s.limiter.connect(s.context.destination);
+      const url = new URL('/audio-bridge/ws', location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'; url.hash = ''; url.search = '';
+      const ws = new WebSocket(url); s.socket = ws; ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        if (!current(s)) return;
+        try { ws.send(JSON.stringify({token: key.value.trim(), role: 'engineer'})); }
+        catch (_) { disconnect('Authentication send failed.'); }
+      };
+      ws.onmessage = event => receive(s, event);
+      ws.onclose = () => { if (current(s)) disconnect('Disconnected. The host may have stopped sharing, revoked the key or closed the engineer session.'); };
+      ws.onerror = () => { if (current(s)) disconnect('Connection failed. Check the secure address and host session. Microphone capture stopped.'); };
+      s.lastPacket = performance.now();
+      s.timer = setInterval(() => {
+        if (current(s) && performance.now() - s.lastPacket > 5000) {
+          disconnect(s.ready ? 'No audio packets for five seconds. Capture stopped; check with the host and reconnect.' : 'Authentication timed out. Check the host session and reconnect.');
+        }
+      }, 1000);
+    } catch (error) { if (current(s)) disconnect('Unable to start playback: ' + error.message); }
+  };
+  window.addEventListener('pagehide', () => disconnect('Disconnected. Playback and microphone capture stopped.'));
+})();
+</script>
+</body>
+</html>

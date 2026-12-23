@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audio Bridge Listener</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f3;--panel:#fff;--text:#202320;--muted:#626862;--line:#d8ddd8;--accent:#236844}
+@media(prefers-color-scheme:dark){:root{--bg:#131715;--panel:#1c211e;--text:#edf2ee;--muted:#b0bbb3;--line:#39443c;--accent:#8bd5ac}}
+*{box-sizing:border-box}body{margin:0;padding:48px 16px;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,sans-serif}
+main{max-width:660px;margin:auto;padding:28px;background:var(--panel);border:1px solid var(--line);border-radius:16px}
+h1{font-size:28px;line-height:1.2;margin:8px 0 18px}p{color:var(--muted)}label{display:block;margin-top:20px}input[type=password]{width:100%;padding:12px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;font:inherit}
+button{font:inherit;padding:10px 18px;margin:16px 8px 0 0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);cursor:pointer}button:disabled{opacity:.5;cursor:default}
+#status{border-left:4px solid var(--accent);padding:10px 14px;margin-top:24px;overflow-wrap:anywhere}small{color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<small>APPLIO · DISCLOSED REMOTE ASSISTANCE</small>
+<h1>Audio Bridge Listener</h1>
+<p>Listen to the audio sources the host explicitly shares. Use headphones. This page never accesses your microphone or camera, and does not record audio.</p>
+<label for="token">Session key</label>
+<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the key supplied by the host">
+<label><input id="consent" type="checkbox"> I am an authorized listener and understand that all meeting participants must agree to audio sharing.</label>
+<button id="connect" type="button">Connect and listen</button>
+<button id="disconnect" type="button" disabled>Disconnect</button>
+<label for="volume">Listening volume: <output id="volume-value">100%</output></label>
+<input id="volume" type="range" min="0" max="300" step="5" value="100" style="width:100%">
+<p><small>Start with a comfortable headphone volume. Raise gradually for quiet speech; turn down if distorted. This changes only what you hear, not other listeners or the meeting.</small></p>
+<div id="status" role="status" aria-live="polite">Disconnected. The host must start the bridge first.</div>
+<p><small>The host can revoke this session at any time. Links expire after four hours. For remote access, use HTTPS or an encrypted SSH tunnel; do not expose plain HTTP to the internet.</small></p>
+</main>
+<script nonce="__NONCE__">
+(() => {
+  const key = document.getElementById('token');
+  const start = document.getElementById('connect');
+  const stop = document.getElementById('disconnect');
+  const status = document.getElementById('status');
+  const consent = document.getElementById('consent');
+  key.value = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+  history.replaceState(null, '', location.pathname + location.search);
+  const volume = document.getElementById('volume');
+  const volumeValue = document.getElementById('volume-value');
+  let socket = null, context = null, playbackGain = null, limiter = null, nextTime = 0, ready = false;
+  let timer = null, lastPacket = 0, packets = 0;
+  volume.oninput = () => {
+    volumeValue.textContent = volume.value + '%';
+    if (playbackGain && context) playbackGain.gain.setTargetAtTime(Number(volume.value) / 100, context.currentTime, .02);
+  };
+  const sources = new Set();
+  function disconnect(message) {
+    const oldSocket = socket; socket = null;
+    if (oldSocket) { oldSocket.onclose = null; oldSocket.onerror = null; oldSocket.close(); }
+    for (const source of sources) { try { source.stop(); } catch (_) {} }
+    sources.clear();
+    if (context) { context.close().catch(() => {}); context = null; }
+    playbackGain = null; limiter = null;
+    clearInterval(timer); timer = null;
+    nextTime = 0; ready = false;
+    start.disabled = false; stop.disabled = true;
+    status.textContent = message;
+  }
+  stop.onclick = () => disconnect('Disconnected. No audio is being received.');
+  start.onclick = async () => {
+    if (!consent.checked) { status.textContent = 'Confirm that you are an authorized listener first.'; return; }
+    if (!key.value.trim()) { status.textContent = 'Enter the session key from the host.'; return; }
+    if (location.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(location.hostname)) {
+      status.textContent = 'Remote listening requires HTTPS. Alternatively open a localhost address through an encrypted SSH tunnel.'; return;
+    }
+    start.disabled = true; stop.disabled = false;
+    status.textContent = 'Connecting…';
+    packets = 0;
+    try {
+      context = new AudioContext();
+      await context.resume();
+      if (!context) return; // The listener may have disconnected while resuming.
+      playbackGain = context.createGain();
+      playbackGain.gain.value = Number(volume.value) / 100;
+      limiter = context.createDynamicsCompressor();
+      limiter.threshold.value = -1; limiter.knee.value = 0; limiter.ratio.value = 20;
+      limiter.attack.value = .003; limiter.release.value = .1;
+      playbackGain.connect(limiter); limiter.connect(context.destination);
+      // The button supplies the user gesture browsers require for audio.
+      const url = new URL('ws', location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.hash = ''; url.search = '';
+      const current = new WebSocket(url);
+      socket = current; current.binaryType = 'arraybuffer';
+      current.onopen = () => { if (socket === current) current.send(JSON.stringify({token: key.value.trim()})); };
+      current.onmessage = event => {
+        if (socket !== current || !context) return;
+        if (typeof event.data === 'string') {
+          try {
+            const meta = JSON.parse(event.data);
+            ready = meta.type === 'ready' && meta.sample_rate === 48000 && meta.encoding === 'pcm_s16le';
+            if (!ready) throw new Error('Unsupported audio format');
+            lastPacket = performance.now();
+            status.textContent = 'Connected — listening. Waiting for audio packets…';
+            timer = setInterval(() => {
+              if (performance.now() - lastPacket > 5000) {
+                disconnect('No audio packets for five seconds. Ask the host to check the capture devices, then reconnect.');
+              }
+            }, 1000);
+          } catch (_) { disconnect('Unsupported server response.'); }
+          return;
+        }
+        if (!ready || event.data.byteLength !== 1920) { disconnect('Unexpected audio format.'); return; }
+        lastPacket = performance.now(); packets++;
+        const view = new DataView(event.data);
+        const buffer = context.createBuffer(1, 960, 48000);
+        const channel = buffer.getChannelData(0);
+        for (let i = 0; i < channel.length; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
+        // Keep at most 250 ms scheduled. Discard old playback after network
+        // bursts instead of making the listener fall seconds behind.
+        if (nextTime - context.currentTime > .25) {
+          for (const source of sources) { try { source.stop(); } catch (_) {} }
+          sources.clear(); nextTime = 0;
+        }
+        nextTime = Math.max(nextTime, context.currentTime + .06);
+        const source = context.createBufferSource(); source.buffer = buffer;
+        source.connect(playbackGain); sources.add(source);
+        source.onended = () => { sources.delete(source); source.disconnect(); };
+        source.start(nextTime); nextTime += buffer.duration;
+        if (packets === 1) status.textContent = 'Connected — audio streaming. If silent, ask the host to check the source levels.';
+      };
+      current.onclose = () => { if (socket === current) disconnect('Disconnected. The host may have stopped sharing, the key may be invalid, or another listener may already be connected.'); };
+      current.onerror = () => { if (socket === current) disconnect('Connection failed. Check the address, secure tunnel and host session.'); };
+    } catch (error) { disconnect('Unable to start playback: ' + error.message); }
+  };
+  window.addEventListener('pagehide', () => disconnect('Disconnected.'));
+})();
+</script>
+</body>
+</html>

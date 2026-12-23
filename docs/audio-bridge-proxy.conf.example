@@ -1,0 +1,45 @@
+# EXAMPLE ONLY. Not installed or activated by Applio.
+# Use on the consultant's host or an approved proxy that can reach its localhost
+# service. Replace the example hostname and certificate paths. Keep Applio bound
+# to 127.0.0.1. Do not expose port 6968 directly. Review with your administrator.
+# This map and limit zone belong in nginx's http {} context.
+map $http_upgrade $bridge_connection {
+    default upgrade;
+    '' close;
+}
+limit_conn_zone $binary_remote_addr zone=bridge_connections:10m;
+
+server {
+    listen 443 ssl;
+    server_name bridge.example.org;
+    ssl_certificate /path/to/approved/fullchain.pem;
+    ssl_certificate_key /path/to/approved/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log off; # Do not keep connection metadata unless policy requires it.
+    client_max_body_size 4k;
+    limit_conn bridge_connections 5;
+
+    location = /audio-bridge/listen {
+        proxy_pass http://127.0.0.1:6968;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location = /audio-bridge/engineer {
+        proxy_pass http://127.0.0.1:6968;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location = /audio-bridge/ws {
+        proxy_pass http://127.0.0.1:6968;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $bridge_connection;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 10s;
+        proxy_buffering off;
+    }
+    # Never proxy the root, Gradio controls, files, training, or /api.
+    location / { return 404; }
+}
